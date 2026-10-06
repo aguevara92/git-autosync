@@ -6,6 +6,8 @@
 #      repo already has its own hooksPath, in which case it only checks for a pre-commit
 #   3. adds .claude/state/ to .gitignore
 #   4. adds the four hooks to .claude/settings.json (keeps every other hook)
+#   5. adds merge=union rules to .gitattributes for append-only notes (two-machine safety)
+#   Optional: an executable .claude/autosync-alert.sh REPO MESSAGE LOG gets called once per sync problem.
 set -e
 ROOT="${1:-$(git rev-parse --show-toplevel)}"
 cd "$ROOT"
@@ -28,6 +30,23 @@ else
 fi
 
 grep -qxF ".claude/state/" .gitignore || { printf '\n# hook runtime state (git-autosync log + throttle stamp)\n.claude/state/\n' >>.gitignore; echo "ok: .claude/state/ added to .gitignore"; }
+
+# Append-only notes: when two machines both add lines, keep both instead of stopping the rebase.
+if ! grep -q "git-autosync: union" .gitattributes 2>/dev/null; then
+  cat >>.gitattributes <<'GA'
+# git-autosync: union merge for append-only notes (laptop + always-on box append to the same lists)
+journal/daily/*.md merge=union
+journal/weekly/*.md merge=union
+journal/mocs/*.md merge=union
+journal/logbooks/*.md merge=union
+journal/sessions/**/INDEX.md merge=union
+memory/MEMORY.md merge=union
+memory/**/MEMORY.md merge=union
+GA
+  echo "ok: merge=union rules added to .gitattributes"
+else
+  echo "ok: .gitattributes union rules already present"
+fi
 
 mkdir -p .claude
 python3 - "$SKILL_REL" <<'PY'
