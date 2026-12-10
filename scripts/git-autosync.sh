@@ -16,13 +16,20 @@
 #   3. A lock (mkdir, stale after 5 min) stops two syncs from racing each other.
 #   4. A real conflict is never auto-resolved: the rebase is aborted, local commits stay, the state is
 #      flagged in .claude/state/autosync.alert, Claude is told on every turn until it is fixed, and
-#      .claude/autosync-alert.sh (optional, per repo, e.g. Telegram) is called once.
+#      .claude/autosync-alert.sh (optional, per repo, e.g. Telegram) is called once, but only if the
+#      problem is still open after AUTOSYNC_ALERT_GRACE_MIN (default 15; 0 = at once), so a race that
+#      the next sync heals never reaches the phone. When an alert that was sent clears,
+#      .claude/autosync-clear.sh REPO LOGFILE (optional) is called once.
 # Never blocks Claude: always exits 0. Safety comes from the pre-commit secret scan
 # (git-hooks/pre-commit, via core.hooksPath). Log: .claude/state/autosync.log
 # Manual run: bash .claude/skills/git-autosync/scripts/git-autosync.sh flush
 
 MODE="${1:-turn}"
-[ -t 0 ] || cat >/dev/null 2>&1 # drain hook JSON on stdin
+# Drain hook JSON on stdin. Hooks close stdin; a manual run from a non-tty shell (Claude's
+# Bash tool) leaves it open, so a plain `cat` would block forever. Read with a timeout instead.
+if [ "$MODE" != "status" ] && [ ! -t 0 ]; then
+  while IFS= read -r -t 2 _; do :; done 2>/dev/null
+fi
 
 ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
 cd "$ROOT" 2>/dev/null || exit 0
@@ -34,23 +41,44 @@ LOG="$STATE/autosync.log"
 STAMP="$STATE/autosync.last"
 LOCK="$STATE/autosync.lock"
 ALERT="$STATE/autosync.alert"
+ALERT_SINCE="$STATE/autosync.alert.since"
+ALERT_SENT="$STATE/autosync.alert.sent"
+GRACE_MIN="${AUTOSYNC_ALERT_GRACE_MIN:-15}"
 THROTTLE_MIN="${AUTOSYNC_THROTTLE_MIN:-10}"
 SELF="$ROOT/.claude/skills/git-autosync/scripts/git-autosync.sh"
 
 log() { echo "$(date '+%F %T') [$MODE] $*" >>"$LOG"; }
 notify() { printf '{"systemMessage": "git autosync: %s"}\n' "$1"; }
 
-# Flag a state that needs a human. External alert fires once per new problem.
+# Flag a state that needs a human. External alert fires once per problem, after the grace period.
 raise() {
   log "ALERT: $1"
-  local first=0
-  [ -f "$ALERT" ] || first=1
+  [ -f "$ALERT" ] || date +%s >"$ALERT_SINCE"
   echo "$1" >"$ALERT"
-  if [ "$first" = 1 ] && [ -x "$ROOT/.claude/autosync-alert.sh" ]; then
-    "$ROOT/.claude/autosync-alert.sh" "$(basename "$ROOT")" "$1" "$LOG" >/dev/null 2>&1 || true
+  maybe_alert
+}
+# Called on every hook run, so a problem that outlives the grace period is sent on the next turn.
+maybe_alert() {
+  [ -f "$ALERT" ] && [ ! -f "$ALERT_SENT" ] || return 0
+  local since; since=$(cat "$ALERT_SINCE" 2>/dev/null || echo 0)
+  [ $(( $(date +%s) - since )) -ge $(( GRACE_MIN * 60 )) ] || return 0
+  touch "$ALERT_SENT"
+  log "alert sent (open since $(date -r "$since" '+%T' 2>/dev/null || echo '?'))"
+  if [ -x "$ROOT/.claude/autosync-alert.sh" ]; then
+    "$ROOT/.claude/autosync-alert.sh" "$(basename "$ROOT")" "$(cat "$ALERT")" "$LOG" >/dev/null 2>&1 || true
   fi
 }
-clear_alert() { [ -f "$ALERT" ] && { rm -f "$ALERT"; log "alert cleared, in sync"; }; return 0; }
+clear_alert() {
+  [ -f "$ALERT" ] || return 0
+  rm -f "$ALERT" "$ALERT_SINCE"
+  log "alert cleared, in sync"
+  if [ -f "$ALERT_SENT" ]; then
+    rm -f "$ALERT_SENT"
+    [ -x "$ROOT/.claude/autosync-clear.sh" ] && \
+      "$ROOT/.claude/autosync-clear.sh" "$(basename "$ROOT")" "$LOG" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
 
 if [ "$MODE" = "status" ]; then
   git fetch -q origin main 2>/dev/null
@@ -109,8 +137,13 @@ commit_all() {
     log "committed $n files: $areas"
     return 0
   fi
-  # pre-commit refused (likely a secret). Unstage so nothing half-done lingers.
+  # Commit refused. Unstage so nothing half-done lingers.
   git reset -q >/dev/null 2>&1
+  if [ -z "$(git config user.email)" ] && tail -n 20 "$LOG" | grep -q "Author identity unknown"; then
+    log "COMMIT BLOCKED: no git identity (user.email unset)"
+    notify "commit failed, no git identity. Run: git config user.name \\\"...\\\" && git config user.email \\\"...\\\""
+    return 2
+  fi
   log "COMMIT BLOCKED by pre-commit, see lines above"
   notify "commit blocked by the secret scan. Check .claude/state/autosync.log and move the key to .env or gitignore the file."
   return 2
@@ -129,7 +162,13 @@ sync_now() {
         local files
         files=$(git diff --name-only --diff-filter=U 2>/dev/null | paste -sd, -)
         git rebase --abort >/dev/null 2>&1
-        raise "rebase conflict with origin/main in: ${files:-unknown}. Local commits kept, nothing pushed. Fix by hand: git pull --rebase, resolve, git push."
+        if [ -n "$files" ]; then
+          raise "rebase conflict with origin/main in: $files. Local commits kept, nothing pushed. Fix by hand: git pull --rebase, resolve, git push."
+        else
+          # No conflicted file: the rebase was interrupted (index.lock held by another git process,
+          # or a file changed under it). Usually heals on the next sync.
+          raise "rebase interrupted, git was busy (no conflicting files). Local commits kept, nothing pushed. Retried on the next sync."
+        fi
         return 1
       fi
     fi
@@ -157,7 +196,7 @@ if [ "$MODE" = "_bg" ]; then
 fi
 
 # Tell Claude about an open problem on every turn, not only at session start.
-[ -f "$ALERT" ] && notify "OUT OF SYNC: $(cat "$ALERT")"
+[ -f "$ALERT" ] && { notify "OUT OF SYNC: $(cat "$ALERT")"; maybe_alert; }
 
 busy && exit 0
 

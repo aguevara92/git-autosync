@@ -1,6 +1,6 @@
 ---
 name: git-autosync
-description: Keep a workspace's GitHub copy current without thinking about it - commit and push on session start, every ~10 minutes of turns, before compact and at session end, with a secret scan in front of every commit. Use when setting up a new workspace or repo ("ponle el autosync", "que se suba solo a GitHub", "install autosync in X"), when GitHub looks behind the local copy, when a session warns "git autosync: ...", or to check whether the last push landed. Not for curated commits with real messages (do those by hand; autosync just sweeps what is left).
+description: 'Keep a workspace''s GitHub copy current without thinking about it - commit and push on session start, every ~10 minutes of turns, before compact and at session end, with a secret scan in front of every commit. Use when setting up a new workspace or repo ("ponle el autosync", "que se suba solo a GitHub", "install autosync in X"), when GitHub looks behind the local copy, when a session warns "git autosync: ...", or to check whether the last push landed. Not for curated commits with real messages (do those by hand; autosync just sweeps what is left). To share a workspace with other people, start in shared-brain, which installs this as its GitHub transport.'
 ---
 
 # git-autosync
@@ -33,9 +33,17 @@ journal indexes conflicted three times in one evening, and a push loop raced its
 4. **Loud on a real conflict.** Never auto-resolved: the rebase is aborted, local commits stay,
    the problem is written to `.claude/state/autosync.alert`, Claude sees `OUT OF SYNC: ...` on
    every turn until a sync succeeds, and `.claude/autosync-alert.sh REPO MESSAGE LOG` (optional,
-   executable, per repo, e.g. a Telegram relay) runs once.
+   executable, per repo, e.g. a Telegram relay) runs once, only if the problem is still open after
+   `AUTOSYNC_ALERT_GRACE_MIN` (default 15, 0 = at once). A race the next sync heals stays silent.
+   When a sent alert clears, `.claude/autosync-clear.sh REPO LOG` (optional) runs once.
+
+## Sharing a workspace with other people
+
+To share one workspace with a partner, an assistant or a team, git-autosync is the transport and [shared-brain](https://github.com/aguevara92/shared-brain) is the layer on top: who is at the keyboard, which business areas each person can open, and a signed log of who changed what. Start from shared-brain, not here: its setup asks GitHub, Drive or Dropbox, recommends GitHub, and sends you back to this skill at the right step. Everyone who clones the repo gets the hooks with it, so each person's changes reach GitHub on their own.
 
 ## Install in a workspace
+
+Source of truth: private repo `aguevara92/claude-skills` (`skills/git-autosync/`). Edit there, push, then `npx skills update git-autosync -p -y` in each workspace. First install: `npx skills add aguevara92/claude-skills --skill git-autosync --agent claude-code --copy -y`, then the steps below.
 
 1. Copy this folder to `<repo>/.claude/skills/git-autosync/`.
 2. Read the repo's `.gitignore` first. Autosync runs `git add -A`: anything not ignored gets
@@ -53,7 +61,8 @@ journal indexes conflicted three times in one evening, and a push loop raced its
    `.claude/settings.json` without touching existing ones, and adds the `merge=union` block
    to `.gitattributes`.
 4b. Optional: an executable `.claude/autosync-alert.sh` that sends `$2` somewhere a person
-   will see it (Telegram, email). Called with REPO MESSAGE LOGFILE, once per new problem.
+   will see it (Telegram, email). Called with REPO MESSAGE LOGFILE, once per problem that outlives
+   the grace period. Optional twin `.claude/autosync-clear.sh REPO LOGFILE` for the "back in sync" note. In Andres's workspaces both export `OPS_WORKSPACE="<Workspace>"` and render on the Telegram message contract (see mini-scheduler `references/message-contract.md`).
 5. Hooks load on the next session. To sweep now: `bash .claude/skills/git-autosync/scripts/git-autosync.sh flush`.
 
 ## Check / fix
@@ -67,7 +76,10 @@ Prints ahead/behind, dirty count, hooksPath, union rule count, open alert and th
 | Log / message | Meaning | Fix |
 |---|---|---|
 | `COMMIT BLOCKED by pre-commit` | secret scan hit | move the key to `.env`, or gitignore the file. False positive only: `git commit --no-verify` by hand |
+| `COMMIT BLOCKED: no git identity` | no `user.email` in the repo; git guessed it from the hostname until the network changed (`Mac.(none)`) | `git config user.name ...` + `git config user.email ...` in the repo, on every machine |
+| `status` or `flush` never returns when run by hand | fixed 2026-10-07: the stdin drain used a blocking `cat`; now `read -t 2`, and `status` skips it | update the skill: `npx skills update git-autosync -p -y` |
 | `OUT OF SYNC: rebase conflict ... in: <files>` | both machines changed the same lines of a non-union file | `git pull --rebase`, resolve the files listed, `git rebase --continue`, `git push`. Next sync clears the alert |
+| `OUT OF SYNC: rebase interrupted, git was busy` | another git process held `index.lock` (two sessions syncing at once) | nothing, the next sync retries. Only if it stays: check `ps aux \| grep git`, then `rm .git/index.lock` |
 | `OUT OF SYNC: push failed 3 times` | network, auth, or a protected branch | `git push` by hand and read the error |
 | `skip: another sync holds the lock` | normal, two hooks fired together | nothing. A lock older than 5 min is removed on its own |
 | `.gitignore missing` | a sync client (Google Drive, Dropbox) deleted it | `git checkout -- .gitignore` |
