@@ -24,6 +24,10 @@ If you run the same workspace on a laptop and an always-on machine, both push to
 
 Every commit goes through a secret scan first. If the staged diff contains something shaped like an API key (Anthropic, OpenAI, GitHub, Google, Shopify, Meta, Supabase, Telegram, Trello, Perplexity, Apify, JWTs, private key blocks), or a `.env` / `.mcp.json` file, the commit is refused and the session gets a one-line warning.
 
+## Sharing a workspace with other people
+
+git-autosync keeps one GitHub repo current. If several people work in the same workspace (a partner, an assistant, a small team) and you want to know who is at the keyboard, decide which parts of the project each person can open, and keep a signed log of who changed what, add [shared-brain](https://github.com/aguevara92/shared-brain) on top. Its setup asks whether the folder should travel over GitHub, Google Drive or Dropbox, recommends GitHub, and installs this skill as part of that path. Everyone who clones the repo gets the hooks too, so each person's changes reach GitHub on their own.
+
 ## Who it is for
 
 People who use Claude Code as a working environment rather than only for code: a folder of notes, client docs, scripts and skills that changes all day. In a folder like that, commits work as a backup, and this skill treats them as one.
